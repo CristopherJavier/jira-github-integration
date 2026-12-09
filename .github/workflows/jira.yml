@@ -1,0 +1,186 @@
+
+name: Jira Integration
+
+on:
+  push:
+    branches:
+      - '**'
+
+permissions:
+  contents: read
+
+jobs:
+  update-jira:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Actualizar ticket de Jira
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_REVIEWER_ACCOUNT_ID: ${{ secrets.JIRA_REVIEWER_ACCOUNT_ID }}
+          JIRA_REVIEWER_FIELD_ID: ${{ secrets.JIRA_REVIEWER_FIELD_ID }}
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import base64
+          import urllib.request
+          import urllib.error
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+              event = json.load(file)
+
+          branch = os.environ["GITHUB_REF_NAME"]
+          commit = event.get("head_commit")
+
+          if not commit or event.get("deleted"):
+              print("No hay un commit para procesar.")
+              exit(0)
+
+          message = commit["message"]
+          author = commit["author"]["name"]
+          url = commit["url"]
+
+          pattern = r"\b[A-Z][A-Z0-9]*-\d+\b"
+          match = re.search(pattern, branch) or re.search(pattern, message)
+
+          if not match:
+              print("No se encontro una clave de Jira.")
+              print("No se modifico ningun ticket.")
+              exit(0)
+
+          ticket = match.group()
+
+          if not ticket.startswith("TEST-"):
+              print("Ticket fuera del proyecto de prueba.")
+              exit(0)
+
+          print(f"Ticket detectado: {ticket}")
+
+          base_url = os.environ["JIRA_BASE_URL"].rstrip("/")
+          email = os.environ["JIRA_EMAIL"]
+          token = os.environ["JIRA_API_TOKEN"]
+          reviewer = os.environ["JIRA_REVIEWER_ACCOUNT_ID"]
+          field = os.environ["JIRA_REVIEWER_FIELD_ID"]
+
+          if not all([base_url, email, token, reviewer, field]):
+              raise SystemExit("Faltan secrets de Jira.")
+
+          auth = base64.b64encode(
+              f"{email}:{token}".encode()
+          ).decode()
+
+          def jira_request(method, endpoint, data=None):
+              body = json.dumps(data).encode() if data is not None else None
+
+              request = urllib.request.Request(
+                  base_url + "/rest/api/3/" + endpoint,
+                  data=body,
+                  method=method,
+                  headers={
+                      "Authorization": f"Basic {auth}",
+                      "Accept": "application/json",
+                      "Content-Type": "application/json"
+                  }
+              )
+
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      result = response.read()
+                      return json.loads(result) if result else None
+              except urllib.error.HTTPError as error:
+                  print(f"Error de Jira: HTTP {error.code}")
+                  raise SystemExit(1)
+
+          issue = jira_request("GET", f"issue/{ticket}?fields=status")
+          current_status = issue["fields"]["status"]["name"]
+
+          transition = None
+
+          if current_status != "Code Review":
+              transitions = jira_request(
+                  "GET", f"issue/{ticket}/transitions"
+              )
+
+              transition = next(
+                  (
+                      t for t in transitions["transitions"]
+                      if t["to"]["name"] == "Code Review"
+                  ),
+                  None
+              )
+
+              if not transition:
+                  raise SystemExit("Transicion Code Review no disponible.")
+
+          # Agregar comentario con los datos del commit
+          lines = [
+              f"Autor: {author}",
+              f"Rama: {branch}",
+              f"Mensaje: {message}"
+          ]
+
+          content = [
+              {
+                  "type": "paragraph",
+                  "content": [{"type": "text", "text": line}]
+              }
+              for line in lines
+          ]
+
+          content.append({
+              "type": "paragraph",
+              "content": [{
+                  "type": "text",
+                  "text": f"Commit: {url}",
+                  "marks": [{
+                      "type": "link",
+                      "attrs": {"href": url}
+                  }]
+              }]
+          })
+
+          jira_request("POST", f"issue/{ticket}/comment", {
+              "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": content
+              }
+          })
+
+          print("Comentario agregado correctamente.")
+
+          # Cambiar el estado a Code Review
+          if transition:
+              jira_request("POST", f"issue/{ticket}/transitions", {
+                  "transition": {"id": transition["id"]}
+              })
+
+          print("Estado Code Review confirmado.")
+
+          # Asignar el campo personalizado Code Reviewer
+          jira_request("PUT", f"issue/{ticket}", {
+              "fields": {
+                  field: [{"accountId": reviewer}]
+              }
+          })
+
+          print("Code Reviewer asignado correctamente.")
+
+          # Verificar el resultado
+          result = jira_request(
+              "GET", f"issue/{ticket}?fields=status,{field}"
+          )
+
+          assert result["fields"]["status"]["name"] == "Code Review"
+          assert any(
+              user["accountId"] == reviewer
+              for user in (result["fields"][field] or [])
+          )
+
+          print("Integracion completada correctamente.")
+          PY
